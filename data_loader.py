@@ -147,21 +147,22 @@ def get_fed_target_rate(start_date: str = DEFAULT_START_DATE) -> pd.Series:
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_bok_base_rate(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
-    한국은행 ECOS API로부터 한국은행 기준금리(722Y001 / 0101000)를 가져옵니다.
+    한국은행 ECOS API로부터 한국은행 기준금리(722Y001 / 0101000)를 일별(D)로 가져옵니다.
+    금통위 개최 당일 즉시 갱신되어 최신 기준금리를 실시간으로 반영합니다.
     """
     bok_key = get_bok_api_key()
     if not bok_key:
         return pd.Series(dtype=float)
         
     start_dt = pd.to_datetime(start_date)
-    start_month = start_dt.strftime("%Y%m")
-    current_month = datetime.now(KST).strftime("%Y%m")
+    start_day = start_dt.strftime("%Y%m%d")
+    current_day = datetime.now(KST).strftime("%Y%m%d")
     
-    # 722Y001: 한국은행 기준금리 및 여수신금리, 0101000: 한국은행 기준금리
-    url = f"https://ecos.bok.or.kr/api/StatisticSearch/{bok_key}/json/kr/1/1000/722Y001/M/{start_month}/{current_month}/0101000"
+    # 722Y001: 한국은행 기준금리 및 여수신금리, 0101000: 한국은행 기준금리, 주기: D (일별)
+    url = f"https://ecos.bok.or.kr/api/StatisticSearch/{bok_key}/json/kr/1/100000/722Y001/D/{start_day}/{current_day}/0101000"
     
     try:
-        resp = requests.get(url, timeout=12)
+        resp = requests.get(url, timeout=15)
         if resp.status_code != 200:
             return pd.Series(dtype=float)
         data = resp.json()
@@ -173,8 +174,8 @@ def fetch_bok_base_rate(start_date: str = DEFAULT_START_DATE) -> pd.Series:
         values = []
         for r in rows:
             try:
-                # TIME is YYYYMM format
-                dt = pd.to_datetime(r["TIME"], format="%Y%m")
+                # TIME is YYYYMMDD format
+                dt = pd.to_datetime(r["TIME"], format="%Y%m%d")
                 val = float(r["DATA_VALUE"])
                 dates.append(dt)
                 values.append(val)
@@ -546,7 +547,7 @@ def load_indicator_dataframe(indicator_name: str, start_date: str, end_date: str
     # 월별 지표인 경우, 해당 월의 관측치(매월 1일)는 해당 월 전체를 대변하므로
     # 월말(예: 8월 1일 관측치 -> 8월 31일)까지 인덱스를 확장하여 일별 결합 시 단절/축 왜곡 방지
     is_monthly_indicator = any(k in indicator_name for k in ["PPI", "CPI", "PCE", "실업률", "Unemployment"])
-    has_monthly_series = any(col in ["PPI_TOTAL", "PPI_CORE", "CPI_TOTAL", "CPI_CORE", "PCE_TOTAL", "PCE_CORE", "UNRATE", "BOK_RATE"] for col in df.columns)
+    has_monthly_series = any(col in ["PPI_TOTAL", "PPI_CORE", "CPI_TOTAL", "CPI_CORE", "PCE_TOTAL", "PCE_CORE", "UNRATE"] for col in df.columns)
     
     if (is_monthly_indicator or has_monthly_series) and max_date is not None:
         month_end = max_date + pd.offsets.MonthEnd(1)
@@ -603,10 +604,10 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
         latest_date = latest_dt.strftime("%Y-%m-%d")
         name = meta.get("name", col)
 
-        # 월별 지표: PPI, CPI, PCE, 실업률, 한국은행 기준금리 또는 매월 1일 관측치
+        # 월별 지표: PPI, CPI, PCE, 실업률 또는 매월 1일 관측치
         # (단, 일별 시계열 데이터는 매월 1일 관측치라도 월별 지표에서 제외)
-        is_monthly = any(k in name for k in ["PPI", "CPI", "PCE", "실업률"]) or (col == "BOK_RATE") or latest_date.endswith("-01")
-        if col in ["FED_TARGET", "DFEDTAR", "DFEDTARU", "BAMLH0A0HYM2", "BAMLH0A1HYBB", "T10Y2Y", "DGS10", "DGS2", "DGS3MO", "WTI", "DXY", "USDKRW", "SP500", "GOLD", "BITCOIN", "SOX", "NASDAQ", "KOSPI", "PER", "PBR"]:
+        is_monthly = any(k in name for k in ["PPI", "CPI", "PCE", "실업률"]) or latest_date.endswith("-01")
+        if col in ["FED_TARGET", "DFEDTAR", "DFEDTARU", "BOK_RATE", "BAMLH0A0HYM2", "BAMLH0A1HYBB", "T10Y2Y", "DGS10", "DGS2", "DGS3MO", "WTI", "DXY", "USDKRW", "SP500", "GOLD", "BITCOIN", "SOX", "NASDAQ", "KOSPI", "PER", "PBR"]:
             is_monthly = False
         is_weekly = (col in ["ICSA", "WALCL"])
 
@@ -638,7 +639,15 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
                 pct_change = 0.0
         else:
             if len(series) >= 2:
-                prev_val = series.iloc[-2]
+                # 정책 기준금리(연준, 한국은행)의 경우 직전 유효 변경치(금통위/FOMC 직전 결정 금리) 대비 변동폭 산출
+                if col in ["FED_TARGET", "BOK_RATE", "DFEDTAR", "DFEDTARU"]:
+                    diff_series = series[series.shift() != series]
+                    if len(diff_series) >= 2:
+                        prev_val = diff_series.iloc[-2]
+                    else:
+                        prev_val = series.iloc[-2]
+                else:
+                    prev_val = series.iloc[-2]
                 delta = latest_val - prev_val
                 pct_change = (delta / abs(prev_val) * 100) if prev_val != 0 else 0
             else:
