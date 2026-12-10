@@ -373,6 +373,9 @@ if "start_date" not in st.session_state:
 
 if "end_date" not in st.session_state:
     st.session_state.end_date = today
+elif st.session_state.range_choice != "CUSTOM" and st.session_state.end_date < today:
+    # 자정 경과 또는 FOMC 새벽 발표 이후 기존 세션의 종료일이 어제 날짜에 고정되지 않도록 자동 최신화
+    st.session_state.end_date = today
 
 # 빠른 선택 버튼 클릭 핸들러
 def set_quick_range(choice: str):
@@ -420,6 +423,8 @@ with st.sidebar:
     with col_up1:
         if st.button("🔄 Update", **_STRETCH_KWARG, help="최신 데이터를 다시 수집하고 캐시를 갱신합니다."):
             st.cache_data.clear()
+            if st.session_state.range_choice != "CUSTOM":
+                st.session_state.end_date = today
             st.toast("최신 공식 발표 데이터를 수집하고 캐시를 갱신했습니다!", icon="✅")
             st.rerun()
     with col_up2:
@@ -437,7 +442,7 @@ with st.sidebar:
     st.markdown("""
     <div style='background-color: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; font-size: 0.78rem; color: #94a3b8;'>
         <b>데이터 출처:</b><br>
-        • 미국 연준 FRED (St. Louis Fed)<br>
+        • 미국 연준 (Federal Reserve Board & FRED)<br>
         • 한국은행 ECOS Open API<br>
         • Yahoo Finance
     </div>

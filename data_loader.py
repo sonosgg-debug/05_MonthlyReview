@@ -17,6 +17,9 @@ except Exception:
         sys.modules["pkg_resources"] = pkg_mock
 
 import os
+import re
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 import requests
 import pandas as pd
 import numpy as np
@@ -121,26 +124,182 @@ def get_fred_series_release_info(series_id: str) -> dict:
 
     return result
 
-@st.cache_data(ttl=3600, show_spinner=False)
+def _parse_fed_rate_token(token: str):
+    """
+    FOMC 성명서/이행노트의 금리 표기(예: '4-1/4', '3-3/4', '1/4', '4', '4.25')를 float(%)로 변환합니다.
+    """
+    t = re.sub(r"[\u2010-\u2015\u2212]", "-", token)
+    t = re.sub(r"[\u00a0\u202f\s]+", " ", t).strip()
+    m = re.match(r"^(\d+)[-\s]+(\d+)/(\d+)$", t)
+    if m:
+        return int(m.group(1)) + int(m.group(2)) / int(m.group(3))
+    m = re.match(r"^(\d+)/(\d+)$", t)
+    if m:
+        return int(m.group(1)) / int(m.group(2))
+    m = re.match(r"^(\d+(?:\.\d+)?)$", t)
+    if m:
+        return float(m.group(1))
+    return None
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_fed_openmarket_rates() -> pd.Series:
+    """
+    미국 연준 공식 Open Market Operations 페이지(federalreserve.gov)에서
+    FOMC 기준금리 변경 이력(시행일 및 상단 목표금리)을 직접 수집합니다.
+    FRED DFEDTARU 일배치(미국 중부 07:01 AM / 한국 22:01)보다 약 18시간 빠르게,
+    FOMC 발표 직후 약 15분 이내에 최신 기준금리를 반영합니다.
+    """
+    url = "https://www.federalreserve.gov/monetarypolicy/openmarket.htm"
+    try:
+        resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        if resp.status_code != 200:
+            return pd.Series(dtype=float)
+        html = resp.content.decode("utf-8", errors="replace")
+        sections = re.findall(
+            r"<h4[^>]*>\s*(\d{4})\s*</h4>.*?<table[^>]*>(.*?)</table>",
+            html,
+            re.DOTALL | re.IGNORECASE
+        )
+        dates = []
+        values = []
+        for year, tbl in sections:
+            for row in re.findall(r"<tr[^>]*>(.*?)</tr>", tbl, re.DOTALL | re.IGNORECASE):
+                cols = [
+                    re.sub(r"<[^>]+>", "", c).strip()
+                    for c in re.findall(r"<td[^>]*>(.*?)</td>", row, re.DOTALL | re.IGNORECASE)
+                ]
+                if len(cols) >= 4:
+                    date_clean = re.sub(r"[^a-zA-Z0-9\s]", "", cols[0]).strip()
+                    date_clean = re.sub(r"\s+", " ", date_clean)
+                    try:
+                        dt = pd.to_datetime(f"{date_clean} {year}", format="%B %d %Y")
+                    except Exception:
+                        try:
+                            dt = pd.to_datetime(f"{date_clean} {year}")
+                        except Exception:
+                            continue
+                    nums = re.findall(r"\d+(?:\.\d+)?", cols[3])
+                    if nums:
+                        dates.append(dt)
+                        values.append(float(nums[-1]))
+        if not dates:
+            return pd.Series(dtype=float)
+        s = pd.Series(data=values, index=dates, name="FED_TARGET")
+        s = s[~s.index.duplicated(keep="last")]
+        return s.sort_index()
+    except Exception as e:
+        print(f"Error fetching Fed openmarket rates: {e}")
+        return pd.Series(dtype=float)
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_latest_fomc_statement_rate():
+    """
+    연준 공식 통화정책 보도자료 RSS(press_monetary.xml)와 최신 FOMC 이행노트/성명서에서
+    발표 직후(수 초 내) 기준금리 상단과 시행일(effective date)을 추출합니다.
+    openmarket.htm 갱신 전(발표 후 0~15분) 또는 페이지 장애 시 초실시간 보완용으로 동작합니다.
+    """
+    rss_url = "https://www.federalreserve.gov/feeds/press_monetary.xml"
+    try:
+        resp = requests.get(rss_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+        if resp.status_code != 200:
+            return None
+        root = ET.fromstring(resp.content)
+        now_utc = datetime.now(timezone.utc)
+        for item in root.findall(".//item"):
+            title = (item.findtext("title") or "").strip()
+            if "fomc statement" not in title.lower():
+                continue
+            link = (item.findtext("link") or "").strip()
+            pub_str = (item.findtext("pubDate") or "").strip()
+            if not link or not pub_str:
+                continue
+            pub_dt = parsedate_to_datetime(pub_str)
+            if pub_dt.tzinfo is None:
+                pub_dt = pub_dt.replace(tzinfo=timezone.utc)
+            # 최근 10일 이내 FOMC 발표만 실시간 파싱 대상
+            if (now_utc - pub_dt).total_seconds() > 10 * 86400:
+                return None
+
+            # 이행노트(a1.htm) 우선 조회 후 성명서(a.htm) 폴백
+            candidate_urls = [link.replace(".htm", "1.htm"), link] if link.endswith(".htm") else [link]
+            for doc_url in candidate_urls:
+                r_doc = requests.get(doc_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+                if r_doc.status_code != 200:
+                    continue
+                txt = r_doc.content.decode("utf-8", errors="replace")
+                txt = re.sub(r"<[^>]+>", " ", txt)
+                txt = re.sub(r"[\u2010-\u2015\u2212]", "-", txt)
+                txt = re.sub(r"[\u00a0\u202f\s]+", " ", txt)
+                m_range = re.search(
+                    r"target range\s+(?:for the federal funds rate\s+)?(?:(?:by\s+[^\.,;]+?\s+to|of|at|to)\s+)?(\d+(?:-\d+/\d+|\.\d+|/\d+)?)\s+to\s+(\d+(?:-\d+/\d+|\.\d+|/\d+)?)\s+percent",
+                    txt,
+                    re.IGNORECASE
+                )
+                if m_range:
+                    upper_val = _parse_fed_rate_token(m_range.group(2))
+                    if upper_val is None:
+                        continue
+                    m_eff = re.search(r"effective\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})", txt)
+                    if m_eff:
+                        eff_dt = pd.to_datetime(m_eff.group(1))
+                    else:
+                        # FOMC 결정은 통상 발표일(미국 동부 기준) 익일부터 발효
+                        eff_dt = pd.Timestamp((pub_dt - timedelta(hours=5)).date()) + pd.Timedelta(days=1)
+                    return (eff_dt, float(upper_val))
+            break
+    except Exception as e:
+        print(f"Error fetching latest FOMC statement rate: {e}")
+    return None
+
+@st.cache_data(ttl=900, show_spinner=False)
 def get_fed_target_rate(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
-    과거 목표금리(DFEDTAR)와 현재 상한 목표금리(DFEDTARU)를 결합하여 일관된 FED Target Rate 생성
+    1) FRED 과거 목표금리(DFEDTAR) + 상한 목표금리(DFEDTARU)로 장기 시계열 구성
+    2) 연준 공식 Open Market Operations(openmarket.htm)로 FRED 일배치 지연(약 18시간) 해소
+    3) 연준 FOMC 보도자료 RSS/이행노트(press_monetary.xml)로 발표 직후 수 초 내 실시간 반영
     """
     s_upper = fetch_fred_raw("DFEDTARU", start_date)
     s_past = fetch_fred_raw("DFEDTAR", start_date)
     
     if s_upper.empty and s_past.empty:
         # Fallback to FEDFUNDS
-        return fetch_fred_raw("FEDFUNDS", start_date)
-    
-    if s_upper.empty:
+        combined = fetch_fred_raw("FEDFUNDS", start_date)
+    elif s_upper.empty:
         combined = s_past
     elif s_past.empty:
         combined = s_upper
     else:
         # Combine upper first, then fill with past
         combined = s_upper.combine_first(s_past)
-        
+
+    start_dt = pd.to_datetime(start_date)
+    today_kst = pd.Timestamp(datetime.now(KST).date())
+
+    # 2단계: 연준 공식 openmarket.htm 최신 결정 병합 (FOMC 발표 후 ~15분 내 반영)
+    s_openmarket = fetch_fed_openmarket_rates()
+    if not s_openmarket.empty:
+        s_om_valid = s_openmarket[(s_openmarket.index >= start_dt) & (s_openmarket.index <= today_kst)]
+        if not s_om_valid.empty:
+            if combined.empty:
+                combined = s_om_valid.copy()
+            else:
+                last_fred_dt = combined.index.max()
+                newer_om = s_om_valid[s_om_valid.index > last_fred_dt]
+                if not newer_om.empty:
+                    combined = pd.concat([combined, newer_om])
+                    combined = combined[~combined.index.duplicated(keep="last")].sort_index()
+
+    # 3단계: 연준 공식 FOMC RSS/이행노트 초실시간 보완 (발표 직후 0~15분 구간 또는 openmarket.htm 지연 시)
+    if combined.empty or combined.index.max() < today_kst:
+        latest_fomc = fetch_latest_fomc_statement_rate()
+        if latest_fomc is not None:
+            eff_dt, upper_val = latest_fomc
+            if eff_dt >= start_dt and eff_dt <= today_kst:
+                if combined.empty or eff_dt > combined.index.max():
+                    combined = combined.copy() if not combined.empty else pd.Series(dtype=float)
+                    combined.loc[eff_dt] = upper_val
+                    combined = combined.sort_index()
+
     combined.name = "FED_TARGET"
     return combined.sort_index()
 
@@ -573,6 +732,11 @@ def load_indicator_dataframe(indicator_name: str, start_date: str, end_date: str
     mask = (df.index >= start_dt) & (df.index <= end_dt)
     filtered_df = df.loc[mask].copy()
     filtered_df.index.name = "Date"
+    # 요약 카드(get_latest_metrics)에서 ffill로 인한 가짜 날짜/0% 변동 왜곡을 방지하기 위해 원본 시리즈 보존
+    filtered_df.attrs["raw_series"] = {
+        k: v.loc[v.index <= end_dt].dropna()
+        for k, v in collected.items()
+    }
     
     return filtered_df
 
@@ -583,18 +747,23 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
     metrics = []
     config = INDICATORS.get(indicator_name, {})
     series_configs = {s["id"]: s for s in config.get("series", [])}
+    raw_series_map = df.attrs.get("raw_series", {}) if hasattr(df, "attrs") else {}
     
     for col in df.columns:
         if col not in series_configs:
             continue
         meta = series_configs[col]
-        series = df[col].dropna()
+        raw_s = raw_series_map.get(col)
+        if raw_s is not None and len(raw_s) > 0:
+            series = raw_s
+        else:
+            series = df[col].dropna()
         if len(series) == 0:
             continue
             
         source = meta.get("source", "")
         fred_id = meta.get("fred_id", meta.get("id"))
-        if source == "FRED" and fred_id and col in ["WALCL", "ICSA"]:
+        if source == "FRED" and fred_id and col in ["WALCL", "ICSA"] and (raw_s is None or len(raw_s) == 0):
             s_raw = fetch_fred_raw(fred_id, DEFAULT_START_DATE, units=meta.get("units"))
             if not s_raw.empty:
                 series = s_raw
@@ -689,7 +858,7 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
         rel_info = None
         next_rel_date = None
         rel_name = None
-        if "FRED" in source or fred_id:
+        if ("FRED" in source) and fred_id and col not in ["FED_TARGET", "WTI"]:
             rel_info = get_fred_series_release_info(fred_id)
             if rel_info:
                 next_rel_date = rel_info.get("next_release")
