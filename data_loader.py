@@ -34,7 +34,7 @@ from config import get_fred_api_key, get_bok_api_key, DEFAULT_START_DATE, INDICA
 # FRED API Base URL
 FRED_BASE_URL = "https://api.stlouisfed.org/fred/series/observations"
 
-@st.cache_data(ttl=1800, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_fred_raw(series_id: str, start_date: str = DEFAULT_START_DATE, units: str = None) -> pd.Series:
     """
     FRED API로부터 시계열 데이터를 직접 가져옵니다. (units: pc1 등 변환 지원)
@@ -73,7 +73,26 @@ def fetch_fred_raw(series_id: str, start_date: str = DEFAULT_START_DATE, units: 
         print(f"Error fetching FRED series {series_id}: {e}")
         return pd.Series(dtype=float)
 
-@st.cache_data(ttl=1800, show_spinner=False)
+def _format_fred_last_updated_kst(last_updated_str: str) -> str:
+    """
+    FRED API의 last_updated 문자열(예: '2026-12-15 09:10:42-06')을 KST 문자열로 변환합니다.
+    """
+    if not last_updated_str:
+        return ""
+    try:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})([+-]\d{2})(?::?(\d{2}))?$", last_updated_str.strip())
+        if m:
+            dt_naive = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+            tz_h = int(m.group(2))
+            tz_m = int(m.group(3) or 0)
+            tz_offset = timezone(timedelta(hours=tz_h, minutes=tz_m if tz_h >= 0 else -tz_m))
+            dt_kst = dt_naive.replace(tzinfo=tz_offset).astimezone(KST)
+            return dt_kst.strftime("%Y-%m-%d %H:%M KST")
+    except Exception:
+        pass
+    return last_updated_str
+
+@st.cache_data(ttl=900, show_spinner=False)
 def get_fred_series_release_info(series_id: str) -> dict:
     """
     FRED API로부터 시리즈의 최신 공식 발표일(last_updated), 최신 관측일(observation_end),
@@ -96,7 +115,9 @@ def get_fred_series_release_info(series_id: str) -> dict:
                 rel_date = last_updated.split(" ")[0] if last_updated else ""
                 result = {
                     "release_date": rel_date,
-                    "observation_end": obs_end
+                    "observation_end": obs_end,
+                    "last_updated_raw": last_updated,
+                    "last_updated_kst": _format_fred_last_updated_kst(last_updated)
                 }
     except Exception as e:
         print(f"Error fetching FRED series info for {series_id}: {e}")
@@ -115,12 +136,95 @@ def get_fred_series_release_info(series_id: str) -> dict:
                 resp_dates = requests.get(url_dates, timeout=6)
                 if resp_dates.status_code == 200:
                     dates_data = resp_dates.json()
-                    today_str = datetime.now(KST).strftime("%Y-%m-%d")
-                    future_dates = [d["date"] for d in dates_data.get("release_dates", []) if d.get("date", "") >= today_str]
+                    # FRED 발표 일정은 미국 동부(EST/EDT) 날짜 기준이며, 이미 당일 발표가 완료된 날짜(rel_date)는 제외
+                    today_us_str = (datetime.now(timezone.utc) - timedelta(hours=5)).strftime("%Y-%m-%d")
+                    min_next_date = max(today_us_str, result.get("release_date", ""))
+                    if result.get("release_date", "") >= today_us_str:
+                        future_dates = [d["date"] for d in dates_data.get("release_dates", []) if d.get("date", "") > min_next_date]
+                    else:
+                        future_dates = [d["date"] for d in dates_data.get("release_dates", []) if d.get("date", "") >= today_us_str]
                     if future_dates:
                         result["next_release"] = future_dates[0]
     except Exception as e:
         print(f"Error fetching FRED release schedule for {series_id}: {e}")
+
+    return result
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_fred_revision_and_mom(
+    series_id: str,
+    release_date: str,
+    prev_date: str,
+    latest_date: str,
+    units: str = None,
+    mom_series_id: str = None
+) -> dict:
+    """
+    FRED ALFRED 빈티지(realtime_start/end)를 활용하여:
+    1) 직전 관측치(prev_date)가 이번 발표(release_date)에서 수정되었는지 비교(발표 전일 vs 최신)
+    2) 물가 지표의 경우 공식 전월비(MoM, units='pch')의 최신치 및 직전월 수정 여부를 함께 조회합니다.
+    """
+    fred_key = get_fred_api_key()
+    if not fred_key or not series_id or not release_date or not prev_date or not latest_date:
+        return {}
+
+    result = {}
+    try:
+        rel_dt = pd.to_datetime(release_date)
+        before_rel_str = (rel_dt - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        obs_start_str = (pd.to_datetime(prev_date) - pd.Timedelta(days=40)).strftime("%Y-%m-%d")
+
+        def _query_obs(sid: str, u: str = None, rt_date: str = None) -> dict:
+            url = f"{FRED_BASE_URL}?series_id={sid}&api_key={fred_key}&file_type=json&observation_start={obs_start_str}"
+            if u:
+                url += f"&units={u}"
+            if rt_date:
+                url += f"&realtime_start={rt_date}&realtime_end={rt_date}"
+            resp = requests.get(url, timeout=8)
+            if resp.status_code != 200:
+                return {}
+            out = {}
+            for o in resp.json().get("observations", []):
+                val_str = o.get("value")
+                if val_str and val_str != ".":
+                    try:
+                        out[o["date"]] = float(val_str)
+                    except ValueError:
+                        continue
+            return out
+
+        # 1) 기본 지표(YoY 또는 원수치)의 직전 관측치 수정 여부 비교
+        obs_latest = _query_obs(series_id, u=units, rt_date=None)
+        obs_before = _query_obs(series_id, u=units, rt_date=before_rel_str)
+
+        if prev_date in obs_latest and prev_date in obs_before:
+            new_v = obs_latest[prev_date]
+            old_v = obs_before[prev_date]
+            threshold = 0.5 if series_id == "ICSA" else 0.005
+            if abs(new_v - old_v) >= threshold:
+                result["prev_revised"] = True
+                result["prev_old"] = old_v
+                result["prev_new"] = new_v
+                result["prev_diff"] = new_v - old_v
+
+        # 2) 물가 지표의 공식 MoM(전월비 %) 최신치 및 직전월 수정 여부 비교
+        if mom_series_id:
+            mom_latest = _query_obs(mom_series_id, u="pch", rt_date=None)
+            mom_before = _query_obs(mom_series_id, u="pch", rt_date=before_rel_str)
+
+            if latest_date in mom_latest:
+                result["latest_mom"] = mom_latest[latest_date]
+            if prev_date in mom_latest:
+                result["prev_mom_new"] = mom_latest[prev_date]
+            if prev_date in mom_latest and prev_date in mom_before:
+                m_new = mom_latest[prev_date]
+                m_old = mom_before[prev_date]
+                if abs(m_new - m_old) >= 0.005:
+                    result["mom_revised"] = True
+                    result["prev_mom_old"] = m_old
+                    result["prev_mom_diff"] = m_new - m_old
+    except Exception as e:
+        print(f"Error fetching FRED revision/MoM for {series_id}: {e}")
 
     return result
 
@@ -451,7 +555,7 @@ def fetch_wti_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     combined.name = "WTI"
     return combined.sort_index()
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_ppi_total_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
     공식 헤드라인 생산자물가지수(PPI Final Demand YoY %):
@@ -474,7 +578,7 @@ def fetch_ppi_total_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     combined.name = "PPI_TOTAL"
     return combined.sort_index()
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_ppi_core_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
     공식 근원 생산자물가지수(Core PPI Final Demand YoY %):
@@ -497,7 +601,7 @@ def fetch_ppi_core_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     combined.name = "PPI_CORE"
     return combined.sort_index()
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_cpi_total_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
     공식 헤드라인 소비자물가지수(CPI YoY %):
@@ -508,7 +612,8 @@ def fetch_cpi_total_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
     s_pc1 = fetch_fred_raw("CPIAUCNS", start_date, units="pc1")
     s_raw = fetch_fred_raw("CPIAUCNS", start_date)
-    
+    interp_dates = set()
+
     if s_raw.empty:
         s = s_pc1 if not s_pc1.empty else pd.Series(dtype=float)
     else:
@@ -516,13 +621,17 @@ def fetch_cpi_total_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
         s_calc = s_raw_m.pct_change(12) * 100
         if s_pc1.empty:
             s = s_calc
+            interp_dates = set(s_calc.dropna().index)
         else:
+            interp_dates = set(s_calc.dropna().index.difference(s_pc1.dropna().index))
             s = s_pc1.combine_first(s_calc)
-            
-    s.name = "CPI_TOTAL"
-    return s.dropna().sort_index()
 
-@st.cache_data(ttl=3600, show_spinner=False)
+    s = s.dropna().sort_index()
+    s.name = "CPI_TOTAL"
+    s.attrs["interpolated_dates"] = interp_dates
+    return s
+
+@st.cache_data(ttl=900, show_spinner=False)
 def fetch_cpi_core_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
     공식 근원 소비자물가지수(Core CPI YoY %):
@@ -532,7 +641,8 @@ def fetch_cpi_core_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
     """
     s_pc1 = fetch_fred_raw("CPILFENS", start_date, units="pc1")
     s_raw = fetch_fred_raw("CPILFENS", start_date)
-    
+    interp_dates = set()
+
     if s_raw.empty:
         s = s_pc1 if not s_pc1.empty else pd.Series(dtype=float)
     else:
@@ -540,11 +650,15 @@ def fetch_cpi_core_data(start_date: str = DEFAULT_START_DATE) -> pd.Series:
         s_calc = s_raw_m.pct_change(12) * 100
         if s_pc1.empty:
             s = s_calc
+            interp_dates = set(s_calc.dropna().index)
         else:
+            interp_dates = set(s_calc.dropna().index.difference(s_pc1.dropna().index))
             s = s_pc1.combine_first(s_calc)
-            
+
+    s = s.dropna().sort_index()
     s.name = "CPI_CORE"
-    return s.dropna().sort_index()
+    s.attrs["interpolated_dates"] = interp_dates
+    return s
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_krx_data(metric_name: str) -> pd.Series:
@@ -733,10 +847,13 @@ def load_indicator_dataframe(indicator_name: str, start_date: str, end_date: str
     filtered_df = df.loc[mask].copy()
     filtered_df.index.name = "Date"
     # 요약 카드(get_latest_metrics)에서 ffill로 인한 가짜 날짜/0% 변동 왜곡을 방지하기 위해 원본 시리즈 보존
-    filtered_df.attrs["raw_series"] = {
-        k: v.loc[v.index <= end_dt].dropna()
-        for k, v in collected.items()
-    }
+    raw_series_dict = {}
+    for k, v in collected.items():
+        sliced = v.loc[v.index <= end_dt].dropna()
+        if hasattr(v, "attrs") and v.attrs:
+            sliced.attrs = dict(v.attrs)
+        raw_series_dict[k] = sliced
+    filtered_df.attrs["raw_series"] = raw_series_dict
     
     return filtered_df
 
@@ -781,8 +898,9 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
         is_weekly = (col in ["ICSA", "WALCL"])
 
         # 전일, 전주 또는 전월(MoM) 대비 증감률(Delta) 정확한 계산
+        prev_dt = None
         if is_monthly:
-            # 월별 고유 관측치(MS)로 MoM(전월 대비) 변동 산출
+            # 월별 고유 관측치(MS)로 전월 대비 변동 산출
             s_monthly = series.resample("MS").first().dropna()
             if len(s_monthly) >= 2:
                 latest_val = s_monthly.iloc[-1]
@@ -790,18 +908,21 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
                 delta = latest_val - prev_val
                 pct_change = (delta / abs(prev_val) * 100) if prev_val != 0 else 0
                 latest_dt = s_monthly.index[-1]
+                prev_dt = s_monthly.index[-2]
                 latest_date = latest_dt.strftime("%Y-%m-%d")
             else:
                 delta = 0.0
                 pct_change = 0.0
         elif is_weekly:
-            s_weekly = series.resample("W").last().dropna()
+            # 주간 지표(ICSA 토요일, WALCL 수요일)는 일요일로 밀리는 resample("W") 대신 원본 공식 관측일 유지
+            s_weekly = series.dropna().sort_index()
             if len(s_weekly) >= 2:
                 latest_val = s_weekly.iloc[-1]
                 prev_val = s_weekly.iloc[-2]
                 delta = latest_val - prev_val
                 pct_change = (delta / abs(prev_val) * 100) if prev_val != 0 else 0
                 latest_dt = s_weekly.index[-1]
+                prev_dt = s_weekly.index[-2]
                 latest_date = latest_dt.strftime("%Y-%m-%d")
             else:
                 delta = 0.0
@@ -813,10 +934,13 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
                     diff_series = series[series.shift() != series]
                     if len(diff_series) >= 2:
                         prev_val = diff_series.iloc[-2]
+                        prev_dt = diff_series.index[-2]
                     else:
                         prev_val = series.iloc[-2]
+                        prev_dt = series.index[-2]
                 else:
                     prev_val = series.iloc[-2]
+                    prev_dt = series.index[-2]
                 delta = latest_val - prev_val
                 pct_change = (delta / abs(prev_val) * 100) if prev_val != 0 else 0
             else:
@@ -853,24 +977,38 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
         else:
             val_str = f"{latest_val:,.2f}"
             delta_str = f"{delta:+,.2f} ({pct_change:+.2f}%)"
-            
+
+        # KPI 카드 증감 색상 의미 체계화 (물가·실업·신용스프레드는 상승=경계/빨강, 하락=완화/초록)
+        higher_is_caution = col in [
+            "PPI_TOTAL", "PPI_CORE", "CPI_TOTAL", "CPI_CORE", "PCE_TOTAL", "PCE_CORE",
+            "UNRATE", "ICSA", "BAMLH0A0HYM2", "BAMLH0A1HYBB"
+        ]
+        if abs(delta) < 1e-9:
+            delta_color = "#94a3b8"
+        elif higher_is_caution:
+            delta_color = "#f87171" if delta > 0 else "#4ade80"
+        else:
+            delta_color = "#4ade80" if delta > 0 else "#f87171"
+
         # 날짜 및 공식 발표일 명확화 (데이터 대상 기간과 실제 발표일의 혼동 원천 차단)
         rel_info = None
         next_rel_date = None
         rel_name = None
+        last_updated_kst = ""
         if ("FRED" in source) and fred_id and col not in ["FED_TARGET", "WTI"]:
             rel_info = get_fred_series_release_info(fred_id)
             if rel_info:
                 next_rel_date = rel_info.get("next_release")
                 rel_name = rel_info.get("release_name")
+                last_updated_kst = rel_info.get("last_updated_kst", "")
 
         period_str = ""
         next_month_str = ""
+        rel_date = None
         if is_monthly:
             period_str = f"{latest_dt.year}년 {latest_dt.month}월 기준"
             next_month_num = (latest_dt.month % 12) + 1
             next_month_str = f"{next_month_num}월분"
-            rel_date = None
             obs_end = rel_info.get("observation_end", "") if rel_info else ""
             if rel_info and rel_info.get("release_date") and (latest_date == obs_end or (obs_end and latest_date[:7] == obs_end[:7])):
                 rel_date = rel_info["release_date"]
@@ -882,7 +1020,6 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
         elif is_weekly:
             period_str = f"{latest_date} 주간"
             next_month_str = ""
-            rel_date = None
             obs_end = rel_info.get("observation_end", "") if rel_info else ""
             if rel_info and rel_info.get("release_date") and (latest_date == obs_end or (obs_end and latest_date[:7] == obs_end[:7])):
                 rel_date = rel_info["release_date"]
@@ -896,16 +1033,81 @@ def get_latest_metrics(df: pd.DataFrame, indicator_name: str):
             next_month_str = ""
             date_display = f"{latest_date} 기준"
 
+        # 직전 발표 수정치(ALFRED 빈티지 비교) 및 물가지표 공식 MoM(%) 조회
+        mom_str = ""
+        revision_note = ""
+        is_revised = False
+        mom_series_map = {
+            "PPI_TOTAL": "PPIFIS",
+            "PPI_CORE": "PPIFES",
+            "CPI_TOTAL": "CPIAUCSL",
+            "CPI_CORE": "CPILFESL",
+            "PCE_TOTAL": "PCEPI",
+            "PCE_CORE": "PCEPILFE",
+        }
+        revision_tracked_cols = set(mom_series_map.keys()) | {"UNRATE", "ICSA"}
+        if col in revision_tracked_cols and rel_date and prev_dt is not None:
+            prev_date_str = prev_dt.strftime("%Y-%m-%d")
+            rev_data = fetch_fred_revision_and_mom(
+                series_id=fred_id,
+                release_date=rel_date,
+                prev_date=prev_date_str,
+                latest_date=latest_date,
+                units=meta.get("units"),
+                mom_series_id=mom_series_map.get(col)
+            )
+            if "latest_mom" in rev_data:
+                mom_str = f"{rev_data['latest_mom']:+.2f}%"
+            rev_parts = []
+            prev_label = f"{prev_dt.month}월" if is_monthly else f"{prev_date_str[5:]}"
+            if rev_data.get("prev_revised"):
+                if unit == "건":
+                    old_s, new_s = f"{int(rev_data['prev_old']):,}", f"{int(rev_data['prev_new']):,}"
+                    if old_s != new_s:
+                        is_revised = True
+                        rev_parts.append(f"{old_s}→{new_s}건")
+                else:
+                    old_s, new_s = f"{rev_data['prev_old']:.2f}%", f"{rev_data['prev_new']:.2f}%"
+                    if old_s != new_s:
+                        is_revised = True
+                        lbl = "YoY " if col in mom_series_map else ""
+                        rev_parts.append(f"{lbl}{old_s}→{new_s}")
+            if rev_data.get("mom_revised"):
+                old_m, new_m = f"{rev_data['prev_mom_old']:+.2f}%", f"{rev_data['prev_mom_new']:+.2f}%"
+                if old_m != new_m:
+                    is_revised = True
+                    rev_parts.append(f"MoM {old_m}→{new_m}")
+            if rev_parts:
+                revision_note = f"{prev_label} 수정 반영: " + " · ".join(rev_parts)
+
+        # CPI 결측월 보간 추정치 사용 여부 확인
+        interpolated_note = ""
+        interp_dates = series.attrs.get("interpolated_dates", set()) if hasattr(series, "attrs") else set()
+        if interp_dates:
+            if latest_dt in interp_dates:
+                interpolated_note = f"{latest_dt.month}월 FRED 결측으로 보간 추정치 사용"
+            elif prev_dt is not None and prev_dt in interp_dates:
+                interpolated_note = f"직전월({prev_dt.month}월) FRED 결측으로 보간 추정치 기준 비교"
+
+        delta_label = "직전월 YoY 대비" if col in mom_series_map else ("직전 주 대비" if is_weekly else "직전 대비")
+
         metrics.append({
             "id": col,
             "name": meta.get("name", col),
             "latest_val": val_str,
             "delta": delta_str,
+            "delta_label": delta_label,
+            "delta_color": delta_color,
+            "mom_str": mom_str,
+            "is_revised": is_revised,
+            "revision_note": revision_note,
+            "interpolated_note": interpolated_note,
             "date": date_display,
             "period_str": period_str,
             "next_month_str": next_month_str,
             "next_release": next_rel_date,
             "release_name": rel_name,
+            "last_updated_kst": last_updated_kst,
             "color": meta.get("color", "#38bdf8")
         })
         

@@ -26,7 +26,6 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-import importlib
 import pandas as pd
 from datetime import datetime, date, timezone, timedelta
 KST = timezone(timedelta(hours=9))
@@ -35,8 +34,6 @@ import inspect
 
 try:
     from config import INDICATORS, DEFAULT_START_DATE
-    import data_loader
-    importlib.reload(data_loader)
     from data_loader import (
         load_indicator_dataframe,
         get_latest_metrics,
@@ -126,6 +123,32 @@ st.markdown("""
         font-size: 0.85rem;
         font-weight: 600;
         margin-top: 2px;
+    }
+    .metric-mom {
+        font-size: 0.80rem;
+        color: #cbd5e1;
+        margin-top: 3px;
+        font-weight: 500;
+    }
+    .metric-revision {
+        font-size: 0.74rem;
+        color: #38bdf8;
+        background: rgba(56, 189, 248, 0.10);
+        border: 1px solid rgba(56, 189, 248, 0.30);
+        border-radius: 5px;
+        padding: 3px 7px;
+        margin-top: 6px;
+        line-height: 1.35;
+    }
+    .metric-warning {
+        font-size: 0.74rem;
+        color: #fbbf24;
+        background: rgba(251, 191, 36, 0.10);
+        border: 1px solid rgba(251, 191, 36, 0.30);
+        border-radius: 5px;
+        padding: 3px 7px;
+        margin-top: 6px;
+        line-height: 1.35;
     }
     
     /* 구분선 */
@@ -572,13 +595,20 @@ if not df_data.empty:
         metric_cols = st.columns(len(metrics))
         for idx, m in enumerate(metrics):
             with metric_cols[idx]:
-                delta_color = "#4ade80" if ("+" in m["delta"] and "%" not in m["latest_val"]) or ("+" in m["delta"] and "환율" in m["name"]) else ("#f87171" if "-" in m["delta"] else "#94a3b8")
+                delta_color = m.get("delta_color", "#94a3b8")
+                delta_label = m.get("delta_label", "직전 대비")
+                mom_html = f'<div class="metric-mom">전월비(MoM): <b>{m["mom_str"]}</b></div>' if m.get("mom_str") else ""
+                rev_html = f'<div class="metric-revision">🔄 {m["revision_note"]}</div>' if m.get("revision_note") else ""
+                warn_html = f'<div class="metric-warning">⚠️ {m["interpolated_note"]}</div>' if m.get("interpolated_note") else ""
                 st.markdown(f"""
                 <div class="metric-card">
                     <div class="metric-label">{m['name']}</div>
                     <div class="metric-date">📅 {m['date']}</div>
                     <div class="metric-val" style="color: {m['color']};">{m['latest_val']}</div>
-                    <div class="metric-delta" style="color: {delta_color};">직전 대비: {m['delta']}</div>
+                    <div class="metric-delta" style="color: {delta_color};">{delta_label}: {m['delta']}</div>
+                    {mom_html}
+                    {rev_html}
+                    {warn_html}
                 </div>
                 """, unsafe_allow_html=True)
                 
@@ -589,17 +619,22 @@ if not df_data.empty:
         latest_period = next((m.get("period_str") for m in metrics if m.get("period_str")), "최신 공식 발표치 기준")
         next_month_label = next((m.get("next_month_str") for m in metrics if m.get("next_month_str")), "")
         next_dt = next_releases[0] if next_releases else None
+        last_updated_kst = next((m.get("last_updated_kst") for m in metrics if m.get("last_updated_kst")), "")
+        has_any_revision = any(m.get("is_revised") for m in metrics)
         
         if next_month_label:
             next_txt = f"차기({next_month_label}) 공식 발표 예정: <b style='color: #fbbf24;'>{next_dt}</b>" if next_dt else f"차기({next_month_label}) 발표: 익월 중순~하순 예정"
         else:
             next_txt = f"차기 공식 발표 예정: <b style='color: #fbbf24;'>{next_dt}</b>" if next_dt else "차기 발표: 일정 확인 중"
+
+        rev_badge = " · <span style='color: #38bdf8; font-weight: 600;'>전월 수정치 자동 반영됨</span>" if has_any_revision else ""
+        updated_badge = f" <span style='color: #94a3b8; font-size: 0.80rem;'>(최종 FRED 갱신: {last_updated_kst})</span>" if last_updated_kst else ""
             
         st.markdown(f"""
         <div style='background: rgba(30, 41, 59, 0.7); border: 1px solid #38bdf8; border-radius: 8px; padding: 10px 16px; margin: 4px 0 14px 0; font-size: 0.86rem; color: #e2e8f0; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;'>
-            <div style='display: flex; align-items: center; gap: 8px;'>
+            <div style='display: flex; align-items: center; gap: 8px; flex-wrap: wrap;'>
                 <span style='color: #38bdf8; font-size: 1.15rem;'>ℹ️</span>
-                <span><b>공식 발표 현황:</b> 미국 정부/연준의 <b>최신 공식 발표치({latest_period})</b>가 정상 반영되어 있습니다. (거시 통계 발표 시차 정상 반영)</span>
+                <span><b>공식 발표 현황:</b> 미국 정부/연준의 <b>최신 공식 발표치({latest_period})</b>가 정상 반영되어 있습니다.{rev_badge}{updated_badge}</span>
             </div>
             <div style='background: #0f172a; border: 1px solid #475569; border-radius: 6px; padding: 4px 10px; font-size: 0.82rem; white-space: nowrap;'>
                 🗓️ {next_txt}
