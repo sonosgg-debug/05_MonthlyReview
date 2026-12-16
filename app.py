@@ -600,17 +600,17 @@ if not df_data.empty:
                 mom_html = f'<div class="metric-mom">전월비(MoM): <b>{m["mom_str"]}</b></div>' if m.get("mom_str") else ""
                 rev_html = f'<div class="metric-revision">🔄 {m["revision_note"]}</div>' if m.get("revision_note") else ""
                 warn_html = f'<div class="metric-warning">⚠️ {m["interpolated_note"]}</div>' if m.get("interpolated_note") else ""
-                st.markdown(f"""
-                <div class="metric-card">
-                    <div class="metric-label">{m['name']}</div>
-                    <div class="metric-date">📅 {m['date']}</div>
-                    <div class="metric-val" style="color: {m['color']};">{m['latest_val']}</div>
-                    <div class="metric-delta" style="color: {delta_color};">{delta_label}: {m['delta']}</div>
-                    {mom_html}
-                    {rev_html}
-                    {warn_html}
-                </div>
-                """, unsafe_allow_html=True)
+                extra_html = "".join(part for part in (mom_html, rev_html, warn_html) if part)
+                card_html = (
+                    f'<div class="metric-card">'
+                    f'<div class="metric-label">{m["name"]}</div>'
+                    f'<div class="metric-date">📅 {m["date"]}</div>'
+                    f'<div class="metric-val" style="color: {m["color"]};">{m["latest_val"]}</div>'
+                    f'<div class="metric-delta" style="color: {delta_color};">{delta_label}: {m["delta"]}</div>'
+                    f'{extra_html}'
+                    f'</div>'
+                )
+                st.markdown(card_html, unsafe_allow_html=True)
                 
     # 공식 발표 현황 및 차기 발표 일정 안내 배너
     is_monthly = any(k in st.session_state.selected_indicator for k in ["PPI", "CPI", "PCE", "실업률", "Unemployment Rate"])
